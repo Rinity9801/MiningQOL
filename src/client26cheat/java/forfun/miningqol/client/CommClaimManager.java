@@ -51,9 +51,24 @@ public class CommClaimManager {
         fastPollTicks = 60;
         autoCheckCounter = CHECK_INTERVAL_TICKS;
 
+        String lowerMessage = message.replaceAll("\u00A7.", "").toLowerCase();
+        boolean explorerMessage = lowerMessage.contains("mineshaft explorer");
+        if (explorerMessage) {
+            explorerDoneAt = System.currentTimeMillis();
+            explorerPending = false;
+        }
         if (!autoTrigger || running) return;
         Minecraft client = Minecraft.getInstance();
         if (client.level == null || client.player == null) return;
+
+        // With the pigeon, Mineshaft Explorer is claimed the moment you're in the shaft and its world is in (see
+        // checkAutoTrigger); its line comes ~1s after you go in. Already claimed (or under way): not again.
+        if (explorerMessage && usePigeon) {
+            if (System.currentTimeMillis() - explorerFiredAt < 30_000L) return;
+            if (hasMineshaftScoreboard(client) && worldLoaded(client)) fireExplorer(client, "mineshaft explorer complete");
+            // else: fired by the shaft-entry check once you're in and it's loaded
+            return;
+        }
 
         // A fresh completion is new evidence — re-arm even while the tab still shows
         // stale DONE lines from the previous claim (those keep the latch stuck).
@@ -259,6 +274,16 @@ public class CommClaimManager {
         java.util.regex.Pattern.compile("^(.+?):\\s*(\\d+(?:\\.\\d+)?%|DONE)\\s*$", java.util.regex.Pattern.CASE_INSENSITIVE);
     private static long lastShaftCheckAt = 0L;
     private static long fireNotBefore = 0L;
+    /** Mineshaft Explorer unfinished on the Commissions widget when last seen (a shaft's tab has no widget). */
+    private static boolean explorerPending = false;
+    /** When its completion line came, and when a claim was started for it in a shaft (pigeon). */
+    private static long explorerDoneAt = 0L, explorerFiredAt = 0L;
+    /** In a shaft with its world in, last tick: entering one is when this turns true. */
+    private static boolean wasInShaft = false;
+    /** The next run starts at once (no beat for the sidebar: the shaft's already been seen, loaded). */
+    private static boolean quickStart = false;
+    /** The run was started on entering the shaft, before Mineshaft Explorer's line: the pigeon waits for it (3s at most). */
+    private static long waitExplorerUntil = 0L;
     private static final int MAX_CLAIM_ATTEMPTS = 10;
     /** Brief pause after the commission menu closes before changing loadouts. */
     private static final int COMMISSION_CLOSE_DELAY_MS = 120;
@@ -285,7 +310,8 @@ public class CommClaimManager {
         phase = !usePigeon ? State.CALL_MISMYLA : wardrobeSwap ? State.OPEN_CLAIM_LOADOUT : State.USE_PIGEON;
         // A beat before the first command so the sidebar can catch up with a location
         // change that happened in the same moment as the trigger.
-        readyAt = System.currentTimeMillis() + 500L;
+        readyAt = System.currentTimeMillis() + (quickStart ? 0L : 500L);
+        quickStart = false;
         timeoutAt = 0L;
         claimAttempts = 0;
 
@@ -324,6 +350,21 @@ public class CommClaimManager {
         if (!autoTrigger && !debug) return; // still scan when debugging so we can inspect
         if (client.level == null || client.player == null) return;
 
+        // With the pigeon, Mineshaft Explorer is claimed as soon as you're in a shaft and its world is in (the user: "if
+        // the mode is pigeon, make it trigger as soon as i enter a shaft and the world loads"), not on its completion
+        // line held 2.5s for the sidebar: in, the shaft's sidebar is what's read, so there's nothing to wait out.
+        boolean inShaftNow = hasMineshaftScoreboard(client);
+        if (!inShaftNow) {
+            wasInShaft = false;
+        } else if (!wasInShaft && worldLoaded(client)) {
+            wasInShaft = true;
+            long now = System.currentTimeMillis();
+            if (autoTrigger && usePigeon && (explorerPending || now - explorerDoneAt < 15_000L) && now - explorerFiredAt > 30_000L) {
+                fireExplorer(client, "in the shaft — Mineshaft Explorer");
+                if (running) return;
+            }
+        }
+
         // Retry a claim that was held for the tab to load (checked every tick).
         if (pendingFireTicks > 0) {
             pendingFireTicks--;
@@ -353,6 +394,7 @@ public class CommClaimManager {
         int miningDone = 0;
         int nonMiningDone = 0;
         int commissionLines = 0;
+        boolean explorerNotDone = false;
         List<String> tab = getTabListLines(client);
         List<String> dbg = printDebug ? new ArrayList<>() : null;
         for (String line : tab) {
@@ -382,6 +424,7 @@ public class CommClaimManager {
                 }
             }
             boolean isDone = progress.equals("done") || progress.startsWith("100");
+            if (instantComm && !isDone) explorerNotDone = true;
 
             if (isMining) {
                 miningTotal++;
@@ -406,6 +449,7 @@ public class CommClaimManager {
             }
         }
 
+        if (commWidget) explorerPending = explorerNotDone;
         if (!autoTrigger) return;
         if (!commWidget) return; // not on a commission island — leave the latch as-is
 
@@ -598,6 +642,12 @@ public class CommClaimManager {
         switch (phase) {
             case USE_PIGEON -> {
                 if (waitForClearAim(client, now)) return;
+                // started on entering the shaft: its Mineshaft Explorer isn't done till its line comes (~1s in);
+                // the menu opened before then has nothing to claim
+                if (now < waitExplorerUntil && explorerDoneAt < explorerFiredAt) {
+                    readyAt = now + 50L;
+                    return;
+                }
                 int slot = findPigeonSlot(client);
                 if (slot < 0) {
                     fail("No Royal Pigeon in your hotbar.");
@@ -689,6 +739,30 @@ public class CommClaimManager {
      */
     static boolean hasMineshaftScoreboard(Minecraft client) {
         return forfun.miningqol.client.party.MineshaftAutoParty.isInMineshaft();
+    }
+
+    /** The claim for Mineshaft Explorer in a shaft, with the pigeon: at once, no hold for the sidebar. */
+    private static void fireExplorer(Minecraft client, String reason) {
+        long now = System.currentTimeMillis();
+        explorerFiredAt = now;
+        explorerPending = false;
+        waitExplorerUntil = explorerDoneAt >= now - 15_000L ? 0L : now + 3_000L;
+        fireNotBefore = 0L;
+        autoTriggerLatch = false;
+        quickStart = true;
+        fireAutoClaim(reason);
+        quickStart = false; // (start() took it; held, it's not for a later run)
+    }
+
+    /** The world round you is in: no loading screen, and your chunk and those round it loaded. */
+    private static boolean worldLoaded(Minecraft client) {
+        if (client.level == null || client.player == null) return false;
+        if (client.gui.screen() instanceof net.minecraft.client.gui.screens.LevelLoadingScreen) return false;
+        int cx = client.player.blockPosition().getX() >> 4, cz = client.player.blockPosition().getZ() >> 4;
+        for (int dx = -1; dx <= 1; dx++)
+            for (int dz = -1; dz <= 1; dz++)
+                if (!client.level.getChunkSource().hasChunk(cx + dx, cz + dz)) return false;
+        return true;
     }
 
     private static boolean isLoadoutOpen(Minecraft client) {
