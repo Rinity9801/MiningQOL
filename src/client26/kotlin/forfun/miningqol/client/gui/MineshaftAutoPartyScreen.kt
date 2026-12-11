@@ -593,13 +593,18 @@ class MineshaftAutoPartyScreen(private val parent: Screen?) : VexelScreen("Mines
             }
             val shortcutDown = KnitKeyboard.isCtrlKeyPressed || KnitKeyboard.isSuperKeyPressed ||
                 (input.modifiers() and (InputConstants.MOD_CONTROL or InputConstants.MOD_SUPER)) != 0
+            // No character with the key: on 26.3 the typed character comes on its own (SDL text input, the
+            // TextInput's onCharType). Passed ' ', keyTyped inserted a space for every key pressed ("typing in the
+            // shaft manager has spaces when i type"); with none it only handles Backspace, Delete, the arrows, Home/End.
             if (shortcutDown) {
-                if (!focused.keyTyped(input.key(), input.keycode(), ' ')) {
+                if (!focused.keyTyped(input.key(), input.keycode(), '\u0000')) {
                     return super.keyPressed(input)
                 }
                 return true
             }
-            if (focused.keyTyped(input.key(), input.keycode(), ' ')) return true
+            // (Escape unfocuses the box; a letter's character comes as typed text: either way nothing else takes the key)
+            focused.keyTyped(input.key(), input.keycode(), '\u0000')
+            return true
         }
         if (input.key() == InputConstants.KEY_ESCAPE) {
             close()
